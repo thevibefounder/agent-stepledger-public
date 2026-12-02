@@ -1,0 +1,3 @@
+#!/bin/sh
+# Resolve the entry point itself before loading the package, even through symlinks.
+exec python3 -I -c 'import pathlib, runpy, sys; entry = pathlib.Path(sys.argv.pop(1)).resolve(strict=True); sys.path.insert(0, str(entry.parent.parent)); runpy.run_module("stepledger", run_name="__main__")' "$0" "$@"
