@@ -40,3 +40,7 @@ This is an initial local CLI. Step lookups use a database index; resume selects 
 The JSON contract version and the local database version are independent. New databases use schema 2. For a schema 1 project, stop writers, back up the database and its journal files, then run `stepledger --project "$PROJECT" --json migrate`. Migration runs in a single transaction, validates the old event step identifiers, and creates the indexes. It returns `migrated:true` once or `false` if already current. A failed migration rolls back. Other commands refuse old or unknown database versions; there is no downgrade command. Never copy a live SQLite database as a backup without a consistent SQLite backup procedure.
 
 Run tests with `python3 -m unittest discover -s tests -v`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
