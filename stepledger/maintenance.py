@@ -23,10 +23,10 @@ def commands(sub):
         p = sub.add_parser(cmd, help=cmd + ' an exact backup of this project')
         p.add_argument('--from', dest='source', required=True)
         p.add_argument('--sha256', required=True)
-    move = sub.add_parser('relocate', help='adopt a journal after moving its checkout')
+    move = sub.add_parser('relocate', allow_abbrev=False, help='adopt a journal after moving its checkout')
     move.add_argument('--from', dest='source', required=True, help='previous absolute project path')
     move.add_argument('--apply', action='store_true', help='create the new journal after preview')
-    prune = sub.add_parser('prune', help='preview removal of old, fully terminal runs')
+    prune = sub.add_parser('prune', allow_abbrev=False, help='preview removal of old, fully terminal runs')
     prune.add_argument('--before', required=True, help='exclusive ISO 8601 timestamp with UTC offset')
     prune.add_argument('--apply', metavar='PLAN_SHA256')
     prune.add_argument('--backup', help='new private snapshot path, required with --apply')
@@ -105,10 +105,16 @@ def backup(conn, project, name):
     path = Path(name).expanduser()
     if not path.is_absolute() or not path.name:
         raise ValueError('use an absolute backup file path')
+    if path.name.lower().endswith(('-wal', '-shm', '-journal')):
+        raise ValueError('do not use a SQLite sidecar name for a backup')
     secure_directory(path.parent)
     path = path.parent.resolve() / path.name
-    if path.is_relative_to(project) or path.is_relative_to(root_for(project).parent.resolve()):
-        raise ValueError('keep backups outside the project and ledger home')
+    # On case-insensitive or normalizing filesystems, even a resolved spelling
+    # can differ from the canonical checkout. Compare directory identities.
+    ledger_home = root_for(project).parent
+    for ancestor in path.parents:
+        if ancestor.samefile(project) or ancestor.samefile(ledger_home):
+            raise ValueError('keep backups outside the project and ledger home')
     with staging(path.parent) as tmp:
         counts = snapshot(conn, tmp, project)
         return dict(path=str(path), sha256=publish(tmp, path), **counts)

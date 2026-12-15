@@ -108,7 +108,8 @@ journal. Use a trusted filesystem with SQLite locking and hard-link support.
 ### Back up and restore
 
 Use an existing owner-only directory outside both the checkout and the ledger
-home. Choose a new filename for every snapshot. For example, with `PROJECT`
+home. Choose a new filename for every snapshot. Avoid SQLite sidecar
+suffixes (`-wal`, `-shm`, `-journal`). For example, with `PROJECT`
 set to the absolute project path and `BACKUP` set to a new absolute file path
 
 ```sh
@@ -134,6 +135,10 @@ STEPLEDGER_HOME="$RECOVERY_HOME" stepledger --project "$PROJECT" handoff --run "
 Keep writers stopped when switching homes. Inspect post-backup work and receipts
 before continuing. A restore only knows about IDs and events in that snapshot.
 If a write reply is lost, inspect the target before repeating the operation.
+A crash can leave private `.stepledger-*` staging directories in a backup
+folder, the ledger home or the system temporary directory. Treat them as
+full journal copies. Check that maintenance has stopped and confirm your
+recovery copy before removing any leftovers.
 
 ### Relocate after a project move
 
@@ -148,7 +153,9 @@ stepledger --project "$NEW" --json relocate --from "$OLD" --apply
 stepledger --project "$NEW" handoff --run "$RUN_ID"
 ```
 
-The first command previews counts. The second checks the source and creates a
+Confirm that the new folder is the intended checkout. StepLedger cannot
+establish that from a missing old path. The first command previews counts.
+The second checks the source and creates a
 consistent copy with the new identity. Use only the new path going forward.
 The original journal remains as a fallback. Recreating the old checkout or
 copying its journal again can fork history. There is no merge or synchronization.
@@ -177,8 +184,13 @@ selected runs, events and worker bindings in one transaction. Allow disk
 space for a full snapshot and time for the scan. Keep the returned backup
 digest. Retired run and event IDs remain reserved to prevent replay. Use
 opaque IDs. SQLite may reuse freed space without shrinking the database.
-This is logical retention, not secure erasure. Backups, old project copies
-and external receipts have separate lifetimes.
+Pruning does not securely erase data. Backups, old project copies and
+external receipts have separate lifetimes.
+
+If the apply reply is lost, a backup alone does not prove the transaction
+committed. Preview the same cutoff again and check the selected runs against
+the journal. A retry after a successful prune reports `retention plan changed`.
+If another apply is needed, review the fresh plan and use a new backup path.
 
 ## Database upgrades
 

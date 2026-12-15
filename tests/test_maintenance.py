@@ -79,6 +79,15 @@ class Maintenance(unittest.TestCase):
         self.call('backup', '--to', self.root / 'leak', error=True)
         self.call('backup', '--to', self.home / 'leak', error=True)
         self.call('backup', '--to', 'local', error=True)
+        self.call('backup', '--to', self.base / 'other.sqlite3-wal', error=True)
+        for protected in (self.home, self.root):
+            inside = protected / 'nested'
+            inside.mkdir(mode=0o700)
+            alias = protected.with_name(protected.name.upper())
+            if not alias.is_dir():
+                alias.symlink_to(protected, target_is_directory=True)
+            self.call('backup', '--to', alias / 'nested' / 'leak', error=True)
+            self.assertFalse((inside / 'leak').exists())
         link = self.base / 'link'
         link.symlink_to(self.file)
         self.call('backup', '--to', link, error=True)
@@ -109,6 +118,7 @@ class Maintenance(unittest.TestCase):
         args = ['relocate', '--from', old]
         old.rename(new)
         self.root = new
+        self.call(*args, '--app', error=True)
         self.assertFalse(self.call(*args)['relocated'])
         self.call('history', '--run', 'job', error=True)
         self.assertTrue(self.call(*args, '--apply')['relocated'])
