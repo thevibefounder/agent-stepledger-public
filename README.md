@@ -1,6 +1,6 @@
 # StepLedger
 
-A local checkpoint journal for a project. It uses Python 3.9+ and the standard library at runtime; it does not call a model or network service, or stage, commit, or push Git changes. The CLI records facts provided by its caller; it cannot verify whether a worker is still running or whether a reported test passed.
+A local checkpoint journal for a project. It uses Python 3.9+ and the standard library at runtime; it does not call a model or network service, or stage, commit, or push Git changes. The CLI records facts provided by its caller; it can check a registered local process but cannot verify whether a reported test passed.
 
 **Distribution:** This source is installed from a checkout. The name `stepledger` on PyPI belongs to a different project; do not install this project with `pip install stepledger` or assume that package is this tool.
 
@@ -29,11 +29,70 @@ All invocations select a project using `--project /absolute/project/path` (defau
 
 Every successful response has `schema_version:1` and `project`; error responses contain `schema_version` and `error`. Event history includes monotonically increasing project-local `sequence` and UTC `recorded_at`. `last_event` is null before any events. Optional fields may be absent, and callers should ignore unknown response fields. Runs are explicitly selected: there is no implicit latest-run selection. JSON input is UTF-8, limited to 1 MiB, and must be an object with only documented fields.
 
+## Recovery handoff
+
+Run `stepledger --project "$PROJECT" handoff --run run-1` for a short operator view.
+Add `--json` **before** the command for the same response as `resume` and `status`.
+All three include a `handoff` object. They never signal a process, dispatch a job,
+change the journal or authorize a retry. The latest event for each step wins.
+
+- `completed`, `blocked` and `cancelled` list step IDs. Completion is a caller report.
+- `unresolved` lists open starts, their event IDs, timestamps, worker observations
+  and suggested actions. The outcome stays `unknown` even when a worker is visible.
+- `recheck` identifies steps with stale file evidence or a recorded revision
+  that differs from the current revision or can no longer be checked.
+- `action` and `guidance` prioritize unresolved work, then stale evidence,
+  blockers and cancellation. Review every flagged step. `automatic_retry` is always
+  false. Caller suggestions are data and may be obsolete.
+
+### Optional local worker registration
+
+After recording a `started` event, have **the actual long-lived worker** invoke
+the CLI directly as its child, before doing work. For example, from a Python worker
+
+```python
+import subprocess
+
+subprocess.run(["stepledger", "--project", project, "--json", "bind-worker",
+                "--run", run_id, "--event", started_event_id],
+               check=True, capture_output=True)
+```
+
+The CLI binds its immediate parent. Do not run this from an interactive shell,
+a supervisor or an intermediary process that will outlive the worker. Use the
+exact project and ledger home used for the start. Only the latest event of a
+step can be bound, and it must be a start. The same worker can repeat the bind
+(`created:false`). Another process cannot replace the binding. The first bind
+creates an optional table in schema 2. It leaves the event and retry input intact.
+No migration is needed for a schema 2 journal. Existing integrations, including
+Relay, remain `untracked` unless their worker launchers participate.
+
+The private journal stores the PID, a digest of process identity and the binding
+time. No command line or environment is stored. Checks compare the local user,
+boot session, process ID and kernel start time on macOS and Linux, including
+the PID namespace on Linux. Use the same local machine and namespace. Registration
+requires access to this information. It can fail in restricted environments.
+A binding is a cooperative observation from a trusted caller, never proof of
+progress, session ownership, descendant status or successful work.
+
+| Worker observation | Interpretation |
+| --- | --- |
+| `live` | A matching non-zombie process was visible during the check. Wait and check the receipt. |
+| `not_found` | No such process was visible or it had exited. |
+| `identity_changed` | The process identity differs, for example after PID reuse. |
+| `unavailable` | The operating system or stored information prevented verification. |
+| `untracked` | This start has no worker binding. |
+
+Checks are point-in-time samples. A process may exit during a read. For every
+uncertain outcome inspect the original worker, receipt and effects before
+considering new work. Keep existing continuation claims intact. Retrying a
+checkpoint write with its original ID and input never requires relaunching a job.
+
 ## Data and scope
 
 By default data lives at `~/.local/share/stepledger/<sha256-of-resolved-project-path>/ledger.sqlite3`; `STEPLEDGER_HOME` overrides the base directory and must be nonempty and absolute after expanding `~`. The resolved path identifies a project, so moving or renaming it changes its identity; there is no migration command yet. The storage base and project folder must be private directories owned by the current user, and the database must be a private user-owned regular file; a symlink database is rejected. New directories and databases are created with owner-only permissions. SQLite uses FULL synchronization and requests fullfsync on macOS. Journal contents remain local until the user copies them elsewhere. Protect the files as private data. There is no automatic redaction or retention policy.
 
-This is an initial local CLI. Step lookups use a database index; resume selects the latest event for each step. Large runs have not been benchmarked. Relay integration is managed separately. A file hash detects changes to that file, including uncommitted changes, but the CLI does not capture a full Git working-tree snapshot or check worker liveness. A crash before the completed event is committed leaves only previously committed facts; inspect the worker or its receipt before retrying. Deleting the data directory removes its checkpoints.
+This is an initial local CLI. Step lookups use a database index; resume selects the latest event for each step. Large runs have not been benchmarked. Relay integration is managed separately. A file hash detects changes to that file, including uncommitted changes, but the CLI does not capture a full Git working-tree snapshot or check unregistered workers. A crash before the completed event is committed leaves only previously committed facts; inspect the worker or its receipt before retrying. Deleting the data directory removes its checkpoints.
 
 ## Database upgrades
 

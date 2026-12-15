@@ -11,6 +11,8 @@ import sys
 import unicodedata
 from datetime import datetime, timezone
 
+from . import handoff, worker
+
 VERSION = 1  # JSON contract
 DB_VERSION = 2
 STATES = ('started', 'completed', 'blocked', 'cancelled')
@@ -198,7 +200,10 @@ def main():
     sub.add_parser('migrate', help='upgrade an existing database schema')
     sub.add_parser('start', help='read run details as JSON from stdin')
     sub.add_parser('record', help='read an event as JSON from stdin')
-    for name in ('status', 'resume', 'history'):
+    bind = sub.add_parser('bind-worker', help='identify the calling worker for a started event')
+    bind.add_argument('--run', required=True)
+    bind.add_argument('--event', required=True)
+    for name in ('status', 'resume', 'history', 'handoff'):
         p = sub.add_parser(name)
         p.add_argument('--run', required=True)
     args = parser.parse_args()
@@ -224,6 +229,9 @@ def main():
             elif row != values:
                 raise ValueError('run_id already exists with different content')
         result.update(run_id=run_id, created=row is None)
+    elif args.command == 'bind-worker':
+        created = worker.bind(conn, text(args.run, 'run_id'), text(args.event, 'event_id'), now)
+        result.update(run_id=args.run, event_id=args.event, created=created)
     elif args.command == 'record':
         obj = input_json()
         allowed(obj, ('event_id', 'run_id', 'step_id', 'actor', 'state', 'outcome', 'next_action', 'evidence', 'revision'))
@@ -306,6 +314,10 @@ def main():
                 ORDER BY seq""", (args.run, args.run))
             steps = {event['step_id']: event for event in map(decode, rows)}
             last_row = conn.execute('SELECT seq, event_id, payload, created_at FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 1', (args.run,)).fetchone()
+            bindings = {}
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_bindings'").fetchone():
+                bindings = {e['event_id']: worker.lookup(conn, e['event_id'])
+                            for e in steps.values() if e['state'] == 'started'}
             conn.commit()
             last_event = decode(last_row) if last_row else None
             if last_event and last_event['step_id'] in steps:
@@ -317,13 +329,16 @@ def main():
                         try:
                             item['current_sha256'] = fingerprint(project, item['path'])
                             item['stale'] = item['current_sha256'] != item['sha256']
-                        except (ValueError, OSError):
+                        except (ValueError, OSError, RuntimeError):
                             item['current_sha256'] = None
                             item['stale'] = True
             result.update(current_revision=current_revision, steps=list(steps.values()), last_event=last_event)
+            result['handoff'] = handoff.build(result['steps'], current_revision, bindings, now)
             result['note'] = 'A started step has an unknown outcome; check the worker or receipt before retrying.'
     conn.close()
-    if args.json:
+    if args.command == 'handoff' and not args.json:
+        print(handoff.render(result), flush=True)
+    elif args.json:
         print(json.dumps(result, ensure_ascii=True), flush=True)
     else:
         print(json.dumps(result, ensure_ascii=True, indent=2), flush=True)
