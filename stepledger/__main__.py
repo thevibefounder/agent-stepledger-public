@@ -11,10 +11,10 @@ import sys
 import unicodedata
 from datetime import datetime, timezone
 
-from . import handoff, worker
+from . import handoff, maintenance, worker
+from .storage import DB_VERSION, connect, root_for
 
 VERSION = 1  # JSON contract
-DB_VERSION = 2
 STATES = ('started', 'completed', 'blocked', 'cancelled')
 
 
@@ -33,71 +33,6 @@ def text(value, name, required=True):
     if not isinstance(value, str) or not value.strip() or len(value) > 10000:
         raise ValueError('%s must be a nonempty string of at most 10000 characters' % name)
     return value
-
-
-def root_for(project):
-    configured = os.environ.get('STEPLEDGER_HOME')
-    if configured is not None and (not configured or not Path(configured).expanduser().is_absolute()):
-        raise ValueError('STEPLEDGER_HOME must be a nonempty absolute path')
-    base = Path(configured).expanduser() if configured is not None else Path.home() / '.local' / 'share' / 'stepledger'
-    return base /  hashlib.sha256(str(project).encode()).hexdigest()
-
-
-def secure_directory(path, create=False):
-    if create:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        raise ValueError('project is not initialized; run init first')
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise ValueError('ledger directory must be a private, user-owned directory: %s' % path)
-
-
-def connect(project, create=False, allow_old=False):
-    os.umask(0o077)
-    folder = root_for(project)
-    db = folder / 'ledger.sqlite3'
-    secure_directory(folder.parent, create=create)
-    secure_directory(folder, create=create)
-    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-    if create:
-        flags |= os.O_CREAT
-    try:
-        fd = os.open(str(db), flags, 0o600)
-    except FileNotFoundError:
-        raise ValueError('project is not initialized; run init first')
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise ValueError('ledger database must be a private, user-owned regular file')
-    finally:
-        os.close(fd)
-    conn = sqlite3.connect(str(db), timeout=30)
-    conn.execute('PRAGMA busy_timeout=30000')
-    conn.execute('PRAGMA synchronous=FULL')
-    if sys.platform == 'darwin':
-        conn.execute('PRAGMA fullfsync=ON')
-    if create:
-        conn.executescript('''CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, goal TEXT NOT NULL, owner TEXT NOT NULL, done TEXT NOT NULL, created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, run_id TEXT NOT NULL REFERENCES runs(run_id), step_id TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
-        ''')
-        conn.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)', ('project', str(project)))
-        conn.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)', ('schema_version', str(DB_VERSION)))
-        conn.commit()
-    conn.execute('PRAGMA foreign_keys=ON')
-    meta = dict(conn.execute('SELECT key, value FROM meta'))
-    if meta.get('project') != str(project):
-        raise ValueError('project identity does not match')
-    schema = meta.get('schema_version')
-    if schema != str(DB_VERSION) and not (allow_old and schema == '1'):
-        raise ValueError('unsupported database schema; run migrate for version 1')
-    if create and schema == str(DB_VERSION):
-        conn.execute('CREATE INDEX IF NOT EXISTS events_run_step_seq ON events(run_id, step_id, seq DESC)')
-        conn.execute('CREATE INDEX IF NOT EXISTS events_run_seq ON events(run_id, seq DESC)')
-        conn.commit()
-    return conn
 
 
 def migrate(conn):
@@ -206,12 +141,27 @@ def main():
     for name in ('status', 'resume', 'history', 'handoff'):
         p = sub.add_parser(name)
         p.add_argument('--run', required=True)
+    maintenance.commands(sub)
     args = parser.parse_args()
     project = canonical_project(args.project)
     if not project.is_dir():
         raise ValueError('project must be an existing directory')
-    conn = connect(project, args.command == 'init', args.command == 'migrate')
     result = {'schema_version': VERSION, 'project': str(project)}
+    if args.command in maintenance.COMMANDS:
+        result.update(maintenance.execute(project, args))
+    else:
+        conn = connect(project, args.command == 'init', args.command == 'migrate')
+        try:
+            journal(conn, project, args, result)
+        finally:
+            conn.close()
+    if args.command == 'handoff' and not args.json:
+        print(handoff.render(result), flush=True)
+    else:
+        print(json.dumps(result, ensure_ascii=True, indent=None if args.json else 2), flush=True)
+
+
+def journal(conn, project, args, result):
     if args.command == 'init':
         result['database'] = str(root_for(project) / 'ledger.sqlite3')
     elif args.command == 'migrate':
@@ -225,6 +175,7 @@ def main():
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute('SELECT goal, owner, done FROM runs WHERE run_id=?', (run_id,)).fetchone()
             if row is None:
+                maintenance.check_id(conn, 'run', run_id)
                 conn.execute('INSERT INTO runs VALUES (?, ?, ?, ?, ?)', (run_id, *values, now()))
             elif row != values:
                 raise ValueError('run_id already exists with different content')
@@ -265,6 +216,7 @@ def main():
         row = conn.execute('SELECT payload FROM events WHERE event_id=?', (obj['event_id'],)).fetchone()
         saved = None
         if row is None:
+            maintenance.check_id(conn, 'event', obj['event_id'])
             saved = {'input': obj, 'revision': obj.get('revision') or git_revision(project), 'evidence': []}
             for item in normalized:
                 entry = dict(item)
@@ -280,6 +232,7 @@ def main():
                     raise ValueError('event_id already exists with different content')
                 result.update(event_id=obj['event_id'], created=False)
             else:
+                maintenance.check_id(conn, 'event', obj['event_id'])
                 if conn.execute('SELECT 1 FROM runs WHERE run_id=?', (obj['run_id'],)).fetchone() is None:
                     raise ValueError('unknown run_id')
                 if obj['state'] in ('started', 'blocked'):
@@ -332,13 +285,6 @@ def main():
             result.update(current_revision=current_revision, steps=list(steps.values()), last_event=last_event)
             result['handoff'] = handoff.build(result['steps'], current_revision, bindings, now)
             result['note'] = 'A started step has an unknown outcome; check the worker or receipt before retrying.'
-    conn.close()
-    if args.command == 'handoff' and not args.json:
-        print(handoff.render(result), flush=True)
-    elif args.json:
-        print(json.dumps(result, ensure_ascii=True), flush=True)
-    else:
-        print(json.dumps(result, ensure_ascii=True, indent=2), flush=True)
 
 
 def classify_error(exc):
