@@ -93,9 +93,92 @@ checkpoint write with its original ID and input never requires relaunching a job
 
 ## Data and scope
 
-By default data lives at `~/.local/share/stepledger/<sha256-of-resolved-project-path>/ledger.sqlite3`; `STEPLEDGER_HOME` overrides the base directory and must be nonempty and absolute after expanding `~`. The resolved path identifies a project, so moving or renaming it changes its identity; there is no migration command yet. The storage base and project folder must be private directories owned by the current user, and the database must be a private user-owned regular file; a symlink database is rejected. New directories and databases are created with owner-only permissions. SQLite uses FULL synchronization and requests fullfsync on macOS. Journal contents remain local until the user copies them elsewhere. Protect the files as private data. There is no automatic redaction or retention policy.
+By default data lives at `~/.local/share/stepledger/<sha256-of-resolved-project-path>/ledger.sqlite3`; `STEPLEDGER_HOME` overrides the base directory and must be nonempty and absolute after expanding `~`. The resolved path identifies a project. After a move, use `relocate` before initializing the new path. The storage base and project folder must be private directories owned by the current user, and the database must be a private user-owned regular file; a symlink database is rejected. New directories and databases are created with owner-only permissions. SQLite uses FULL synchronization and requests fullfsync on macOS. Journal contents remain local until the user copies them elsewhere. Protect the files as private data. There is no automatic redaction or retention policy.
 
 This is an initial local CLI. Step lookups use a database index; resume selects the latest event for each step. Large runs have not been benchmarked. Relay integration is managed separately. A file hash detects changes to that file, including uncommitted changes, but the CLI does not capture a full Git working-tree snapshot or check unregistered workers. A crash before the completed event is committed leaves only previously committed facts; inspect the worker or its receipt before retrying. Deleting the data directory removes its checkpoints.
+
+## Journal maintenance (0.3.0)
+
+These commands cover the selected project's local schema 2 journal, including
+worker bindings. They do not move a checkout, update Relay registrations or
+claims, copy referenced evidence files, or dispatch workers. Back up those
+separate resources independently. Keep backups as private as the original
+journal. Use a trusted filesystem with SQLite locking and hard-link support.
+
+### Back up and restore
+
+Use an existing owner-only directory outside both the checkout and the ledger
+home. Choose a new filename for every snapshot. For example, with `PROJECT`
+set to the absolute project path and `BACKUP` set to a new absolute file path
+
+```sh
+stepledger --project "$PROJECT" --json backup --to "$BACKUP"
+stepledger --project "$PROJECT" --json verify --from "$BACKUP" --sha256 "$DIGEST"
+```
+
+Set `DIGEST` to the returned `backup.sha256` value and store it separately.
+The SQLite backup API captures committed data even with live writers. StepLedger
+checks integrity, foreign keys, schema version and project identity, and publishes
+the snapshot without overwriting a file. A digest detects changes, but cannot
+authenticate the source. Use only your own trusted snapshots.
+
+To test recovery, set `RECOVERY_HOME` to a fresh absolute directory. Use the
+original project path, which must exist. The target must have no journal.
+Do not run `init` first.
+
+```sh
+STEPLEDGER_HOME="$RECOVERY_HOME" stepledger --project "$PROJECT" --json restore --from "$BACKUP" --sha256 "$DIGEST"
+STEPLEDGER_HOME="$RECOVERY_HOME" stepledger --project "$PROJECT" handoff --run "$RUN_ID"
+```
+
+Keep writers stopped when switching homes. Inspect post-backup work and receipts
+before continuing. A restore only knows about IDs and events in that snapshot.
+If a write reply is lost, inspect the target before repeating the operation.
+
+### Relocate after a project move
+
+Save the exact canonical `project` path from a successful CLI response as
+`OLD` before the move. Stop writers and workers, take a backup, move the
+checkout, then select its new location with the same ledger home. The old
+checkout path must be absent and the new path must have no ledger yet.
+
+```sh
+stepledger --project "$NEW" --json relocate --from "$OLD"
+stepledger --project "$NEW" --json relocate --from "$OLD" --apply
+stepledger --project "$NEW" handoff --run "$RUN_ID"
+```
+
+The first command previews counts. The second checks the source and creates a
+consistent copy with the new identity. Use only the new path going forward.
+The original journal remains as a fallback. Recreating the old checkout or
+copying its journal again can fork history. There is no merge or synchronization.
+Relative evidence is rechecked under the new path. Absolute evidence paths
+are unchanged and can become stale. Update any external project binding
+separately before resuming work.
+
+### Preview and apply retention
+
+Nothing expires automatically. Use an exclusive timestamp with a timezone,
+for example `2026-01-01T00:00:00Z`. Pick a cutoff in the past.
+
+```sh
+stepledger --project "$PROJECT" --json prune --before "$CUTOFF"
+stepledger --project "$PROJECT" --json prune --before "$CUTOFF" --apply "$PLAN" --backup "$NEW_BACKUP"
+```
+
+Review `run_ids` and the event count, then set `PLAN` to `plan_sha256` and
+`NEW_BACKUP` to a new private snapshot path. Only entire runs with all events
+before the cutoff and a completed or cancelled latest event on every step
+qualify. Empty, open and blocked runs are protected. A changed selection or
+changed event data requires another preview.
+
+Apply holds a writer lock, takes and validates a full backup, then removes
+selected runs, events and worker bindings in one transaction. Allow disk
+space for a full snapshot and time for the scan. Keep the returned backup
+digest. Retired run and event IDs remain reserved to prevent replay. Use
+opaque IDs. SQLite may reuse freed space without shrinking the database.
+This is logical retention, not secure erasure. Backups, old project copies
+and external receipts have separate lifetimes.
 
 ## Database upgrades
 
