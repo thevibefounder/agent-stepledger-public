@@ -95,6 +95,7 @@ class Handoff(unittest.TestCase):
             self.assertFalse(self.record()['created'])
             self.record('newer')
             self.assertEqual(self.report()['unresolved'][0]['worker'], 'untracked')
+            self.assertEqual(self.report()['prior_workers'][0]['event_id'], 'open')
             with self.assertRaisesRegex(ValueError, 'latest'):
                 worker.bind(conn, 'one', 'open', lambda: 'now')
             self.record('done', 'a', 'completed', outcome='verified')
@@ -102,6 +103,7 @@ class Handoff(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'latest'):
                     worker.bind(conn, 'one', event, lambda: 'now')
             self.assertEqual(self.report()['action'], 'review')
+            self.assertEqual(self.report()['prior_workers'], [])
 
     def test_worker_disappears_between_clients(self):
         try:
@@ -147,3 +149,36 @@ time.sleep(60)
         with mock.patch.object(worker, 'identity', side_effect=PermissionError()):
             with self.assertRaisesRegex(ValueError, 'cannot verify'):
                 worker.parent_identity()
+
+    def test_earlier_worker_visible_across_block_and_restart(self):
+        try:
+            worker.identity(os.getpid())
+        except worker.UNAVAILABLE:
+            self.skipTest('kernel process identity unavailable')
+        self.record()
+        self.call('bind-worker', '--run', 'one', '--event', 'open')
+        for state in ['blocked', 'started']:
+            self.record('new-' + state, state=state)
+            r = self.report()
+            self.assertEqual(r['action'], 'inspect')
+            self.assertEqual(len(r['prior_workers']), 1)
+            self.assertEqual(r['prior_workers'][0]['worker'], 'live')
+            self.assertEqual(r['prior_workers'][0]['event_id'], 'open')
+            if state == 'started':
+                self.assertEqual(r['unresolved'][0]['worker'], 'untracked')
+        self.start('two')
+        self.call('record', data=dict(run_id='two', event_id='two', step_id='a',
+                                      state='started', actor='worker'))
+        self.assertEqual(self.call('resume', '--run', 'two')['handoff']['prior_workers'], [])
+
+    def test_linux_stat_parsing_and_boot_change(self):
+        stat = b'82 (name ) space) S ' + b'0 ' * 18 + b'12345 0'
+        with mock.patch.object(sys, 'platform', 'linux'), mock.patch.object(
+                Path, 'read_text', return_value='0' * 32) as boot, mock.patch.object(
+                os, 'readlink', side_effect=lambda name: str(os.getpid()) if name == '/proc/self' else 'pid:[7]'), mock.patch(
+                'builtins.open', mock.mock_open(read_data=stat)), mock.patch.object(
+                os, 'fstat', return_value=mock.Mock(st_uid=os.geteuid())):
+            self.assertEqual(worker._linux(82)[-1], 12345)
+            token = worker.identity(82)
+            boot.return_value = '1' * 32
+            self.assertEqual(worker.observe((82, token, 'time')), 'identity_changed')

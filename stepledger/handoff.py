@@ -16,11 +16,16 @@ ACTIONS = {
 
 
 def build(steps, revision, bindings, checked_at):
-    report = dict(completed=[], unresolved=[], blocked=[], cancelled=[], recheck=[])
+    report = dict(completed=[], unresolved=[], blocked=[], cancelled=[], recheck=[], prior_workers=[])
     for event in steps:
         step, state = event['step_id'], event['state']
+        workers = bindings.get(step, {})
+        for event_id, prior in workers.items():
+            if event_id != event['event_id']:
+                report['prior_workers'].append(dict(step_id=step, event_id=event_id,
+                                                    bound_at=prior[2], worker=observe(prior)))
         if state == 'started':
-            binding = bindings.get(event['event_id'])
+            binding = workers.get(event['event_id'])
             item = dict(step_id=step, event_id=event['event_id'], outcome='unknown',
                         worker=observe(binding), started_at=event['recorded_at'])
             if binding:
@@ -35,7 +40,9 @@ def build(steps, revision, bindings, checked_at):
             report['recheck'].append(dict(step_id=step, stale_paths=stale,
                                           revision_changed_or_unavailable=changed))
     unresolved = report['unresolved']
-    if unresolved:
+    if report['prior_workers']:
+        action = 'inspect'
+    elif unresolved:
         action = 'inspect' if any(i['action'] == 'inspect' for i in unresolved) else 'wait'
     elif report['recheck']:
         action = 'recheck'
@@ -67,6 +74,9 @@ def render(result):
             lines.append('  Reported  ' + quote(event['outcome']))
         if event.get('next_action'):
             lines.append('  Caller suggestion  ' + quote(event['next_action']))
+    for item in report['prior_workers']:
+        lines.append('Earlier start %s on %s  worker %s' %
+                     (quote(item['event_id']), quote(item['step_id']), item['worker']))
     for item in report['recheck']:
         if item['revision_changed_or_unavailable']:
             lines.append('Recheck %s  revision changed or unavailable' % quote(item['step_id']))

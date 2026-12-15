@@ -314,10 +314,7 @@ def main():
                 ORDER BY seq""", (args.run, args.run))
             steps = {event['step_id']: event for event in map(decode, rows)}
             last_row = conn.execute('SELECT seq, event_id, payload, created_at FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 1', (args.run,)).fetchone()
-            bindings = {}
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_bindings'").fetchone():
-                bindings = {e['event_id']: worker.lookup(conn, e['event_id'])
-                            for e in steps.values() if e['state'] == 'started'}
+            bindings = worker.step_bindings(conn, args.run, steps.values())
             conn.commit()
             last_event = decode(last_row) if last_row else None
             if last_event and last_event['step_id'] in steps:

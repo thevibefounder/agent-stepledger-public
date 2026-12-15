@@ -23,6 +23,7 @@ def _darwin(pid):
     # sys/proc_info.h: PROC_PIDTBSDINFO (3), struct proc_bsdinfo.
     layout = struct.Struct('=12I48x6I2Q')
     buf = ctypes.create_string_buffer(layout.size)
+    ctypes.set_errno(0)
     n = lib.proc_pidinfo(pid, 3, ctypes.c_uint64(0), buf, len(buf))
     if n == 0 and ctypes.get_errno() == errno.ESRCH:
         raise Gone
@@ -134,3 +135,17 @@ def json_state(payload):
 def lookup(conn, event_id):
     return conn.execute('SELECT pid, token, bound_at FROM worker_bindings WHERE event_id=?',
                         (event_id,)).fetchone()
+
+
+def step_bindings(conn, run_id, events):
+    # Only read the history of unresolved steps, via events_run_step_seq.
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_bindings'").fetchone():
+        return {}
+    result = {}
+    for event in events:
+        if event['state'] in ('started', 'blocked'):
+            rows = conn.execute('''SELECT e.event_id, b.pid, b.token, b.bound_at
+                FROM events e JOIN worker_bindings b ON b.event_id=e.event_id
+                WHERE e.run_id=? AND e.step_id=? ORDER BY e.seq''', (run_id, event['step_id']))
+            result[event['step_id']] = {row[0]: row[1:] for row in rows}
+    return result

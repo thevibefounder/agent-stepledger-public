@@ -39,6 +39,9 @@ change the journal or authorize a retry. The latest event for each step wins.
 - `completed`, `blocked` and `cancelled` list step IDs. Completion is a caller report.
 - `unresolved` lists open starts, their event IDs, timestamps, worker observations
   and suggested actions. The outcome stays `unknown` even when a worker is visible.
+- `prior_workers` preserves separate observations for earlier bound starts on
+  unresolved or blocked steps. A new start never inherits the previous identity.
+  Check earlier workers before proceeding. Terminal steps retire these observations.
 - `recheck` identifies steps with stale file evidence or a recorded revision
   that differs from the current revision or can no longer be checked.
 - `action` and `guidance` prioritize unresolved work, then stale evidence,
