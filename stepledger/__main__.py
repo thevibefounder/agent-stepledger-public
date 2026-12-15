@@ -216,6 +216,7 @@ def journal(conn, project, args, result):
         row = conn.execute('SELECT payload FROM events WHERE event_id=?', (obj['event_id'],)).fetchone()
         saved = None
         if row is None:
+            maintenance.check_id(conn, 'event', obj['event_id'])
             saved = {'input': obj, 'revision': obj.get('revision') or git_revision(project), 'evidence': []}
             for item in normalized:
                 entry = dict(item)

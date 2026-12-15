@@ -104,6 +104,9 @@ worker bindings. They do not move a checkout, update Relay registrations or
 claims, copy referenced evidence files, or dispatch workers. Back up those
 separate resources independently. Keep backups as private as the original
 journal. Use a trusted filesystem with SQLite locking and hard-link support.
+On macOS, publication also requires a successful full disk flush
+(`F_FULLFSYNC`). A failed flush can leave the destination file in place,
+but prune will keep all runs.
 
 ### Back up and restore
 
@@ -146,6 +149,8 @@ Save the exact canonical `project` path from a successful CLI response as
 `OLD` before the move. Stop writers and workers, take a backup, move the
 checkout, then select its new location with the same ledger home. The old
 checkout path must be absent and the new path must have no ledger yet.
+For a case-only rename on a case-insensitive filesystem, use a distinct
+intermediate path and relocate after each move.
 
 ```sh
 stepledger --project "$NEW" --json relocate --from "$OLD"
@@ -177,7 +182,8 @@ Review `run_ids` and the event count, then set `PLAN` to `plan_sha256` and
 `NEW_BACKUP` to a new private snapshot path. Only entire runs with all events
 before the cutoff and a completed or cancelled latest event on every step
 qualify. Empty, open and blocked runs are protected. A changed selection or
-changed event data requires another preview.
+changed event data requires another preview. Applying an empty plan
+returns `applied:false` and creates no backup.
 
 Apply holds a writer lock, takes and validates a full backup, then removes
 selected runs, events and worker bindings in one transaction. Allow disk

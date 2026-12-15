@@ -183,6 +183,14 @@ class Maintenance(unittest.TestCase):
         reply = self.call(*before, '--apply', token, '--backup', self.file)
         self.assertTrue(reply['applied'])
         self.assertEqual(self.call(*before)['run_ids'], [])
+        empty = self.call(*before)['plan_sha256']
+        skip = self.base / 'empty-plan'
+        self.assertFalse(self.call(*before, '--apply', empty, '--backup', skip)['applied'])
+        self.assertFalse(skip.exists())
+        retry = dict(run_id='job', event_id='done', step_id='a', state='completed',
+                     actor='worker', outcome='work', evidence=[
+                         dict(kind='artifact', description='file', path='absent')])
+        self.assertIn('retired', self.call('record', data=retry, error=True))
         self.assertIn('retired', self.start('job', error=True))
         self.assertIn('retired', self.record('done', run='empty', error=True))
         self.call('history', '--run', 'job', error=True)
@@ -204,6 +212,30 @@ class Maintenance(unittest.TestCase):
         self.call(*before, '--apply', token, '--backup', self.file, error=True)
         self.assertFalse(self.file.exists())
         self.assertEqual(len(self.history()), 2)
+
+    def test_failed_snapshot_flush_preserves_all_runs(self):
+        self.record('done')
+        args = self.cutoff()
+        token = self.call(*args)['plan_sha256']
+        # Fail the last flush during publication, after the link succeeds.
+        fault = ('import fcntl; fcntl.fcntl = fail' if sys.platform == 'darwin'
+                 else 'import stepledger.maintenance as m; m.sync_directory = fail')
+        script = """import runpy
+def fail(*args):
+    raise OSError("snapshot flush failed")
+""" + fault + """
+runpy.run_module('stepledger', run_name='__main__')
+"""
+        res = subprocess.run([sys.executable, '-c', script, '--project', self.root, '--json',
+                              *args, '--apply', token, '--backup', self.file],
+                             env=dict(os.environ, STEPLEDGER_HOME=str(self.home),
+                                      PYTHONPATH=str(CLI.parents[1])),
+                             cwd=self.base, capture_output=True, text=True, timeout=12)
+        self.assertEqual(res.returncode, 3, res.stderr)
+        self.assertIn('snapshot flush failed', json.loads(res.stderr)['error'])
+        self.assertTrue(self.file.exists())
+        self.assertEqual(self.call(*args)['plan_sha256'], token)
+        self.assertEqual(self.history()[0]['event_id'], 'done')
 
     def test_retention_rolls_back_on_delete_failure(self):
         self.record('done')

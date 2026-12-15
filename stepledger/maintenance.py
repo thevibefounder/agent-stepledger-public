@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 import time
 
@@ -93,11 +94,16 @@ def publish(tmp, dest):
         for chunk in iter(lambda: f.read(1024 * 1024), b''):
             h.update(chunk)
         os.fsync(f.fileno())
-    try:
-        os.link(tmp, dest)
-    except FileExistsError:
-        raise ValueError('destination already exists')
-    sync_directory(dest.parent)
+        try:
+            os.link(tmp, dest)
+        except FileExistsError:
+            raise ValueError('destination already exists')
+        sync_directory(dest.parent)
+        # Flush the drive cache after publishing the directory entry. If
+        # this fails, report an error before any retention deletes can run.
+        if sys.platform == 'darwin':
+            import fcntl
+            fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)
     return h.hexdigest()
 
 
