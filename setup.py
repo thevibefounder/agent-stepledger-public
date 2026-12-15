@@ -2,7 +2,7 @@ from setuptools import setup
 
 setup(
     name='stepledger',
-    version='0.1.1',
+    version='0.2.0',
     description='Local checkpoint journal for project work',
     packages=['stepledger'],
     python_requires='>=3.9',
